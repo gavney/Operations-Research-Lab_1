@@ -6,6 +6,10 @@ from .blocks import FORM, Gap, H, PageBreak, S, T, TableBlock, _n
 
 def f(v) -> str:
     """Число: целое, дробь (если красиво) или десятичное; минус — типографский."""
+    if isinstance(v, str):
+        return v.replace("-", "−")
+    if hasattr(v, "m") or type(v).__name__ == "MNum":
+        return str(v)
     v = float(v)
     if abs(v - round(v)) < 1e-9:
         s = str(int(round(v)))
@@ -121,18 +125,22 @@ def dual_blocks(task, res):
         nxt = steps[k + 1]["basis"] if k + 1 < len(steps) else None
         row = col = None
         if nxt:
-            row = next(i for i in range(m) if nxt[i] != basis[i])
-            col = nxt[row]
+            row = next((i for i in range(m) if nxt[i] != basis[i]), None)
+            col = nxt[row] if row is not None else None
         blocks += S(f"Таблица {k + 1}", "green")
-        pc = free.index(col) if nxt else None
+        pc = free.index(col) if (nxt and col is not None and col in free) else None
         blocks.append(TableBlock([names[j] for j in free] + ["b"], [name(c) for c in basis], rows, "Δ",
                                  [f(t[-1][j]) for j in free] + [f(t[-1][-1])],
-                                 pivot=(row, pc) if nxt else None, hl_row=row, hl_col=pc))
-        if nxt:
-            neg = f(t[row][-1])
-            blocks += T(f"Ведущая строка {name(basis[row])} (b = {neg} — наименьшее отрицательное). "
-                        f"Ведущий столбец {name(col)} (наименьшее Δ/|a| среди отрицательных a). "
-                        f"Вводим {name(col)}, выводим {name(basis[row])}.", "orange")
+                                 pivot=(row, pc) if (nxt and row is not None and pc is not None) else None,
+                                 hl_row=row, hl_col=pc))
+        if nxt and row is not None and col is not None:
+            if st.get("note"):
+                blocks += T(st["note"], "orange")
+            else:
+                neg = f(t[row][-1])
+                blocks += T(f"Ведущая строка {name(basis[row])} (b = {neg} — наименьшее отрицательное). "
+                            f"Ведущий столбец {name(col)} (наименьшее Δ/|a| среди отрицательных a). "
+                            f"Вводим {name(col)}, выводим {name(basis[row])}.", "orange")
         else:
             if res["status"] == "optimal":
                 blocks += T("Все b ≥ 0 — план оптимален.", "green", bold=True)
