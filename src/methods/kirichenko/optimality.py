@@ -121,7 +121,6 @@ def build_equations_system(dual_task: LinearTask, Ix: frozenset[int], Jx: frozen
         normal_j = j + 1
         sign = dual_task['constraint_signs'][j]
 
-        # Включаем уравнение, если j в J(x) или ограничение изначально является равенством '=' (для переменных '∀')
         if normal_j in Jx or sign == '=':
             new_row = []
 
@@ -188,7 +187,6 @@ def solve_plan_system(system: LinearPlanCheckSystem, num_dual_vars: Optional[int
         pivot_cols[r] = lead
         lead += 1
 
-    # Проверка на несовместность: строка вида 0 = c (c != 0)
     for i in range(num_eq):
         is_zero_row = all(abs(val) < 1e-9 for val in aug[i][:-1])
         if is_zero_row and abs(aug[i][-1]) > 1e-9:
@@ -196,11 +194,9 @@ def solve_plan_system(system: LinearPlanCheckSystem, num_dual_vars: Optional[int
 
     y_star = [0.0] * num_vars
 
-    # Базисные переменные по точно определенным ведущим столбцам
     for r, col in pivot_cols.items():
         y_star[col] = aug[r][-1]
 
-    # Контрольная проверка решения исходной системы
     for i in range(num_eq):
         left_side = sum(a[i][j] * y_star[j] for j in range(num_vars))
         if abs(left_side - b[i]) > 1e-7:
@@ -241,7 +237,6 @@ def check_plan_optimality(task: LinearTask, plan: list[float]) -> PlanCheckResul
     if len(plan) != len(task['objective_coefficients']):
         raise ValueError("Количество коэффициентов плана должно совпадать с количеством переменных задачи!")
 
-    # 1. Проверка допустимости плана в прямой задаче
     feasibility_violations = is_plan_normal(task=task, plan=plan)
     if feasibility_violations:
         return PlanCheckResult(
@@ -251,12 +246,10 @@ def check_plan_optimality(task: LinearTask, plan: list[float]) -> PlanCheckResul
             estimates=None
         )
 
-    # 2. Построение двойственной задачи и множеств
     new_matrix = create_reverb_matrix(task=task)
     set_of_i = create_Ix(task=task, plan=plan)
     set_of_j = create_Jx(plan=plan, task=task)
 
-    # 3. Составление и решение системы уравнений для y
     plan_of_system = build_equations_system(dual_task=new_matrix, Ix=set_of_i, Jx=set_of_j)
     solve_of_plan_system = solve_plan_system(
         system=plan_of_system,
@@ -271,7 +264,6 @@ def check_plan_optimality(task: LinearTask, plan: list[float]) -> PlanCheckResul
             estimates=None
         )
 
-    # 4. Проверка противоречий в двойственной задаче
     dual_violations = check_dual_contradictions(dual_task=new_matrix, y_star=solve_of_plan_system, Jx=set_of_j)
 
     if dual_violations:
