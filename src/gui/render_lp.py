@@ -160,12 +160,13 @@ def simultaneous_blocks(task, res, way="formula"):
             blocks += S(f"Таблица {st['iteration'] + 1}", "purple")
             rows = [[f(v) for v in r] for r in st["rows"]]
             pv = (piv["row"], piv["col"]) if piv and piv.get("leave") else None
+            hl_col = piv["col"] if piv and "col" in piv else (pv[1] if pv else None)
             blocks.append(TableBlock(st["free"] + ["b"], st["basis"], rows, "Δ", [f(v) for v in st["delta"]],
-                                     pivot=pv, hl_row=pv[0] if pv else None, hl_col=pv[1] if pv else None))
+                                     pivot=pv, hl_row=pv[0] if pv else None, hl_col=hl_col))
             if pv:
                 blocks += T(f"Вводим {piv['enter']}, выводим {piv['leave']}.", "orange")
             elif piv:
-                blocks += T("Столбец без положительных элементов — f не ограничена.", "red")
+                blocks += T(f"Столбец {piv['enter']} без положительных элементов — f не ограничена.", "red")
             else:
                 blocks += T("Все Δj ≥ 0 — план оптимален.", "green", bold=True)
     if p["status"] != "optimal":

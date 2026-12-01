@@ -61,16 +61,6 @@ def check_task(task: LinearTask) -> None:
 # Шаг 1. Двойственная задача
 # ---------------------------------------------------------------------------
 def build_dual(task: LinearTask) -> LinearTask:
-    """Построение двойственной задачи по правилам двойственности.
-
-    c <-> b, A -> A^T, экстремум меняется на противоположный.
-    Для x >= 0:
-      если прямая -> max, ограничения двойственной >= c;
-      если прямая -> min, ограничения двойственной <= c.
-    Знаки переменных y_i:
-      для max: '<=' -> y >= 0; '>=' -> y <= 0; '=' -> y любого знака;
-      для min: '>=' -> y >= 0; '<=' -> y <= 0; '=' -> y любого знака.
-    """
     A = task["constraint_matrix"]
     b = task["right_sides"]
     c = task["objective_coefficients"]
@@ -143,8 +133,6 @@ def _dual_step(dual: LinearTask) -> dict[str, object]:
 # Шаг 2. Канонический вид и симплекс-таблицы Жордана
 # ---------------------------------------------------------------------------
 class JordanTable:
-    """Таблица Жордана: строки — базис, столбцы — свободные переменные + b."""
-
     def __init__(self, basis: list[int], free: list[int], rows: Matrix, delta: list[Fraction]):
         self.basis = list(basis)
         self.free = list(free)
@@ -152,8 +140,7 @@ class JordanTable:
         self.delta = list(delta)
 
     def entering(self) -> int | None:
-        """Столбец с наименьшим отрицательным Δ; при равенстве — наименьший номер (правило Бланда)."""
-        cands = [k for k, d in enumerate(self.delta[:-1]) if d < 0]
+        cands = [k for k, d in enumerate(self.delta[:-1]) if d <= 0]
         return min(cands, key=lambda k: self.free[k]) if cands else None
 
     def leaving(self, k: int) -> int | None:
@@ -191,7 +178,7 @@ class JordanTable:
             "rows": [[_f(v) for v in row] for row in self.rows],
             "delta": [_f(v) for v in self.delta],
             "pivot": pivot,
-        }
+        } 
 
 
 def to_canonical_general(task: LinearTask):
@@ -363,9 +350,18 @@ def solve_simplex_general(task: LinearTask, max_iterations: int):
             steps.append(t.snapshot(iteration, None, var_names))
             return t, steps, "optimal", A_canon, c_canon, var_names, total_canon, has_pure_slack
 
+        u = t.unbounded_col()
+        if u is not None:
+            steps.append(t.snapshot(iteration, {
+                "enter": var_names[t.free[u]],
+                "leave": None,
+                "col": u,
+            }, var_names))
+            return t, steps, "unbounded", A_canon, c_canon, var_names, total_canon, has_pure_slack
+
         r = t.leaving(k)
         if r is None:
-            steps.append(t.snapshot(iteration, {"enter": var_names[t.free[k]], "leave": None}, var_names))
+            steps.append(t.snapshot(iteration, {"enter": var_names[t.free[k]], "leave": None, "col": k}, var_names))
             return t, steps, "unbounded", A_canon, c_canon, var_names, total_canon, has_pure_slack
 
         steps.append(t.snapshot(iteration, {
