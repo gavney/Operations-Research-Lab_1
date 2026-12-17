@@ -19,13 +19,14 @@ def f(v) -> str:
     return s.replace("-", "−")
 
 
-def lin(coefs, prefix="x") -> str:
+def lin(coefs, prefix="x", names=None) -> str:
     parts = []
     for j, c in enumerate(coefs):
         if abs(c) < 1e-12:
             continue
         mag = abs(c)
-        term = (f"{f(mag)}" if abs(mag - 1) > 1e-12 else "") + f"{prefix}{j + 1}"
+        vname = names[j] if names and j < len(names) else f"{prefix}{j + 1}"
+        term = (f"{f(mag)}" if abs(mag - 1) > 1e-12 else "") + vname
         parts.append(("− " if c < 0 else "+ ") + term if parts else ("−" if c < 0 else "") + term)
     return " ".join(parts) if parts else "0"
 
@@ -112,6 +113,8 @@ def dual_blocks(task, res):
     blocks = H("Двойственный симплекс-метод", "red") + task_blocks(task)
     n = len(task["objective_coefficients"])
     steps = res["steps"]
+    if not steps:
+        return blocks + _result(task, res)
     m = len(steps[0]["tableau"]) - 1
     names = [f"x{j + 1}" for j in range(n)] + [f"s{i + 1}" for i in range(m)]
 
@@ -120,28 +123,31 @@ def dual_blocks(task, res):
 
     for k, st in enumerate(steps):
         t, basis = st["tableau"], st["basis"]
-        free = [j for j in range(len(names)) if j not in set(basis)]   # Жордан: только небазисные сверху
-        rows = [[f(t[i][j]) for j in free] + [f(t[i][-1])] for i in range(m)]
+        m_cur = len(t) - 1
+        dropped = set(st.get("dropped") or ())
+        free = [j for j in range(len(names)) if j not in set(basis) and j not in dropped]
+        rows = [[f(t[i][j]) for j in free] + [f(t[i][-1])] for i in range(m_cur)]
         nxt = steps[k + 1]["basis"] if k + 1 < len(steps) else None
         row = col = None
-        if nxt:
-            row = next((i for i in range(m) if nxt[i] != basis[i]), None)
+        if st.get("pivot") is not None:
+            row, col = st["pivot"]
+        elif nxt and len(nxt) == m_cur:
+            row = next((i for i in range(m_cur) if nxt[i] != basis[i]), None)
             col = nxt[row] if row is not None else None
         blocks += S(f"Таблица {k + 1}", "green")
-        pc = free.index(col) if (nxt and col is not None and col in free) else None
+        pc = free.index(col) if (col is not None and col in free) else None
         blocks.append(TableBlock([names[j] for j in free] + ["b"], [name(c) for c in basis], rows, "Δ",
                                  [f(t[-1][j]) for j in free] + [f(t[-1][-1])],
-                                 pivot=(row, pc) if (nxt and row is not None and pc is not None) else None,
+                                 pivot=(row, pc) if (row is not None and pc is not None) else None,
                                  hl_row=row, hl_col=pc))
-        if nxt and row is not None and col is not None:
-            if st.get("note"):
-                blocks += T(st["note"], "orange")
-            else:
-                neg = f(t[row][-1])
-                blocks += T(f"Ведущая строка {name(basis[row])} (b = {neg} — наименьшее отрицательное). "
-                            f"Ведущий столбец {name(col)} (наименьшее Δ/|a| среди отрицательных a). "
-                            f"Вводим {name(col)}, выводим {name(basis[row])}.", "orange")
-        else:
+        if st.get("note"):
+            blocks += T(st["note"], "orange")
+        elif row is not None and col is not None:
+            neg = f(t[row][-1])
+            blocks += T(f"Ведущая строка {name(basis[row])} (b = {neg} — наименьшее отрицательное). "
+                        f"Ведущий столбец {name(col)} (наименьшее Δ/|a| среди отрицательных a). "
+                        f"Вводим {name(col)}, выводим {name(basis[row])}.", "orange")
+        elif k == len(steps) - 1:
             if res["status"] == "optimal":
                 blocks += T("Все b ≥ 0 — план оптимален.", "green", bold=True)
     return blocks + _result(task, res)
@@ -160,9 +166,10 @@ def simultaneous_blocks(task, res, way="formula"):
     for st in p["steps"]:
         if st["step"] == "canonical_form":
             A, b = st["constraint_matrix"], st["right_sides"]
+            vnames = st.get("var_names")
             for row, rhs in zip(A, b):
-                blocks += FORM(lin(row) + f" = {f(rhs)}", "black", 2)
-            blocks += FORM("f(x) = " + lin(st["objective_coefficients"]) + " → max", "black", 2)
+                blocks += FORM(lin(row, names=vnames) + f" = {f(rhs)}", "black", 2)
+            blocks += FORM("f(x) = " + lin(st["objective_coefficients"], names=vnames) + " → max", "black", 2)
         elif st["step"] == "simplex_table":
             piv = st["pivot"]
             blocks += S(f"Таблица {st['iteration'] + 1}", "purple")
@@ -186,15 +193,20 @@ def simultaneous_blocks(task, res, way="formula"):
     n, m = len(task["objective_coefficients"]), len(task["constraint_matrix"])
     if way == "inverse":
         blocks += S("Способ 2: обратная матрица, y* = C_B · B⁻¹", "green")
-        blocks += T("Базисные переменные конечной таблицы: " + ", ".join(s2["basis_vars"]) +
-                    ". Составляем B из столбцов A^j базисных переменных (из канонического вида) "
-                    "и вектор C_B из их коэффициентов в целевой функции.", "black")
-        blocks += FORM("C_B = " + _vec(s2["c_B"]), "black")
-        blocks.append(TableBlock(["A" + v[1:] for v in s2["basis_vars"]], [""] * m,
-                                 [[f(v) for v in r] for r in s2["B"]], corner="B"))
-        blocks += T("Находим обратную матрицу B⁻¹ (схема [B | E] → [E | B⁻¹]):", "black")
-        blocks.append(TableBlock([f"y{k + 1}" for k in range(m)], list(s2["basis_vars"]),
-                                 [[f(v) for v in r] for r in s2["B_inv"]], corner="B⁻¹"))
+        if s2["B"]:
+            m_act = len(s2["B"])
+            act_rows = s2.get("active_rows", list(range(m)))
+            blocks += T("Базисные переменные конечной таблицы: " + ", ".join(s2["basis_vars"]) +
+                        ". Составляем B из столбцов A^j базисных переменных (из канонического вида) "
+                        "и вектор C_B из их коэффициентов в целевой функции.", "black")
+            blocks += FORM("C_B = " + _vec(s2["c_B"]), "black")
+            blocks.append(TableBlock(["A" + v[1:] for v in s2["basis_vars"]], [""] * m_act,
+                                     [[f(v) for v in r] for r in s2["B"]], corner="B"))
+            blocks += T("Находим обратную матрицу B⁻¹ (схема [B | E] → [E | B⁻¹]):", "black")
+            blocks.append(TableBlock([f"y{k + 1}" for k in act_rows], list(s2["basis_vars"]),
+                                     [[f(v) for v in r] for r in s2["B_inv"]], corner="B⁻¹"))
+        if s2.get("dropped_rows"):
+            blocks += T("Линейно зависимые ограничения исключены, соответствующие yi = 0.", "grey")
         blocks += FORM("y* = C_B · B⁻¹ = " + _vec(s2["y"]), "red")
         y_used = s2["y"]
     else:

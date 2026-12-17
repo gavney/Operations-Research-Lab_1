@@ -1,3 +1,4 @@
+from fractions import Fraction
 from typing import Optional, Tuple
 import copy
 
@@ -95,36 +96,39 @@ class MNum:
                 parts.append(f'{self.m:g}M')
 
         if abs(self.c) > 1e-9 or not parts:
-            c_val = round(self.c, 4)
-            if abs(c_val - round(c_val)) < 1e-9:
-                c_val = int(round(c_val))
-            if parts:
-                if c_val > 0:
-                    parts.append(f'+ {c_val}')
-                elif c_val < 0:
-                    parts.append(f'- {abs(c_val)}')
+            fr = Fraction(self.c).limit_denominator(1000)
+            if abs(float(fr) - self.c) < 1e-9:
+                c_txt = f"{fr.numerator}" if fr.denominator == 1 else f"{fr.numerator}/{fr.denominator}"
+                c_neg = fr.numerator < 0
+                c_abs = f"{abs(fr.numerator)}" if fr.denominator == 1 else f"{abs(fr.numerator)}/{fr.denominator}"
             else:
-                parts.append(f'{c_val}')
+                c_val = round(self.c, 3)
+                c_txt = f"{c_val:g}"
+                c_neg = c_val < 0
+                c_abs = f"{abs(c_val):g}"
+
+            if parts:
+                if not c_neg:
+                    parts.append(f'+ {c_abs}')
+                else:
+                    parts.append(f'- {c_abs}')
+            else:
+                parts.append(c_txt)
 
         return ' '.join(parts).replace('-', '−')
 
 
-def build_simplex_table(task: LinearTask) -> Tuple[list[list[MNum]], list[int], list[str], list[int]]:
-    """
-    Строит начальную симплекс-таблицу двойственного симплекс-метода.
-    Выполняет замену переменных для x_j <= 0 (x_j' = -x_j >= 0)
-    и расщепление равенств '=' на два противоположных неравенства '<=' и '>='.
-    При наличии отрицательных оценок Δ_j < 0 добавляет искусственное ограничение вида
-    sum_{j in neg} x_j <= M для обеспечения начальной двойственной допустимости.
-    """
-    c = list(task['objective_coefficients'])
-    A = [list(row) for row in task['constraint_matrix']]
+def _var_name(idx: int, num_vars: int) -> str:
+    return f"x{idx + 1}" if idx < num_vars else f"s{idx - num_vars + 1}"
+
+
+def _prepare_normalized(task: LinearTask):
+    c = [float(x) for x in task['objective_coefficients']]
+    A = [[float(v) for v in row] for row in task['constraint_matrix']]
     b = [MNum(x, 0.0) for x in task['right_sides']]
     signs = list(task['constraint_signs'])
     xi_signs = list(task.get('constraint_signs_of_xi') or ['>='] * len(c))
-
     num_vars = len(c)
-
 
     for j in range(num_vars):
         if xi_signs[j] == '<=':
@@ -132,36 +136,39 @@ def build_simplex_table(task: LinearTask) -> Tuple[list[list[MNum]], list[int], 
             for i in range(len(A)):
                 A[i][j] = -A[i][j]
 
-
-    norm_A = []
-    norm_b = []
+    norm_A: list[list[float]] = []
+    norm_b: list[MNum] = []
+    is_eq: list[bool] = []
 
     for i in range(len(b)):
         sign = signs[i]
         row = list(A[i])
         rhs = b[i]
-
         if sign == '<=':
             norm_A.append(row)
             norm_b.append(rhs)
+            is_eq.append(False)
         elif sign == '>=':
             norm_A.append([-x for x in row])
             norm_b.append(-rhs)
+            is_eq.append(False)
         elif sign == '=':
             norm_A.append(row)
             norm_b.append(rhs)
-            norm_A.append([-x for x in row])
-            norm_b.append(-rhs)
+            is_eq.append(True)
 
     mult = 1 if task['maximize'] else -1
     initial_deltas = [-c[j] * mult for j in range(num_vars)]
     neg_vars = [j for j in range(num_vars) if initial_deltas[j] < -1e-9]
+    return norm_A, norm_b, is_eq, xi_signs, initial_deltas, neg_vars
 
-    if neg_vars:
-        art_row = [1.0 if j in neg_vars else 0.0 for j in range(num_vars)]
-        norm_A.append(art_row)
-        norm_b.append(MNum(0.0, 1.0))  
 
+def _build_table_from_normalized(
+    norm_A: list[list[float]],
+    norm_b: list[MNum],
+    initial_deltas: list[float],
+    num_vars: int,
+) -> Tuple[list[list[MNum]], list[int]]:
     num_constraints = len(norm_b)
     num_cols = num_vars + num_constraints + 1
     num_rows = num_constraints + 1
@@ -172,17 +179,113 @@ def build_simplex_table(task: LinearTask) -> Tuple[list[list[MNum]], list[int], 
     for i in range(num_constraints):
         for j in range(num_vars):
             table[i][j] = MNum(norm_A[i][j], 0.0)
-
         slack_index = num_vars + i
         table[i][slack_index] = MNum(1.0, 0.0)
         basics.append(slack_index)
-
         table[i][-1] = norm_b[i]
 
     for j in range(num_vars):
         table[-1][j] = MNum(initial_deltas[j], 0.0)
 
+    return table, basics
+
+
+def build_simplex_table(task: LinearTask) -> Tuple[list[list[MNum]], list[int], list[str], list[int]]:
+    """
+    Строит начальную симплекс-таблицу двойственного симплекс-метода:
+    ровно по одной строке и одной дополнительной переменной s_i на каждое ограничение.
+    """
+    norm_A, norm_b, _is_eq, xi_signs, initial_deltas, neg_vars = _prepare_normalized(task)
+    table, basics = _build_table_from_normalized(
+        norm_A, norm_b, initial_deltas, len(task['objective_coefficients'])
+    )
     return table, basics, xi_signs, neg_vars
+
+
+def _choose_dual_feasible_basis(
+    norm_A: list[list[float]],
+    initial_deltas: list[float],
+    is_eq: list[bool],
+    norm_b: list[MNum],
+) -> Optional[list[int]]:
+    """
+    Находит базис из m переменных исходной задачи (без лишних ограничений),
+    обеспечивающий двойственную допустимость Δ >= 0.
+    Возвращает None, если двойственная задача несовместна.
+    """
+    from src.methods.mimohod.artificial_basis import solve_artificial_basis
+
+    m = len(norm_A)
+    n = len(initial_deltas)
+    dual_task: LinearTask = {
+        "objective_coefficients": [float(x.c) for x in norm_b],
+        "constraint_matrix": [[norm_A[i][j] for i in range(m)] for j in range(n)],
+        "constraint_signs": [">="] * n,
+        "right_sides": [-d for d in initial_deltas],
+        "maximize": False,
+        "constraint_signs_of_xi": ["∀" if eq else ">=" for eq in is_eq],
+    }
+
+    res = solve_artificial_basis(dual_task)
+    y = None
+    if res["status"] == "optimal" and res["plan"] is not None:
+        y = res["plan"]
+    elif res["status"] == "unbounded":
+        feas_task = dict(dual_task)
+        feas_task["objective_coefficients"] = [0.0] * m
+        feas_task["maximize"] = True
+        r2 = solve_artificial_basis(feas_task)  # type: ignore[arg-type]
+        if r2["status"] == "optimal" and r2["plan"] is not None:
+            y = r2["plan"]
+
+    if y is None:
+        return None
+
+    z_x: list[int] = []
+    for j in range(n):
+        val = sum(norm_A[i][j] * y[i] for i in range(m)) + initial_deltas[j]
+        if val < -1e-6:
+            return None
+        if abs(val) <= 1e-6:
+            z_x.append(j)
+
+    z_s_ineq = [n + i for i in range(m) if (not is_eq[i]) and abs(y[i]) <= 1e-6]
+    z_s_eq = [n + i for i in range(m) if is_eq[i] and abs(y[i]) <= 1e-6]
+
+    full_cols: dict[int, list[float]] = {j: [norm_A[i][j] for i in range(m)] for j in range(n)}
+    for i in range(m):
+        col = [0.0] * m
+        col[i] = 1.0
+        full_cols[n + i] = col
+
+    chosen: list[int] = []
+    basis_mat: list[list[float]] = []
+    pivots: list[int] = []
+
+    for cand in z_s_ineq + z_x + z_s_eq:
+        vec = list(full_cols[cand])
+        for r, pv_vec in zip(pivots, basis_mat):
+            factor = vec[r]
+            if abs(factor) > 1e-10:
+                for k in range(m):
+                    vec[k] -= factor * pv_vec[k]
+        best_r = None
+        best_v = 1e-9
+        for r in range(m):
+            if r not in pivots and abs(vec[r]) > best_v:
+                best_v = abs(vec[r])
+                best_r = r
+        if best_r is not None:
+            pv = vec[best_r]
+            for k in range(m):
+                vec[k] /= pv
+            pivots.append(best_r)
+            basis_mat.append(vec)
+            chosen.append(cand)
+            if len(chosen) == m:
+                break
+
+    return chosen if len(chosen) == m else None
 
 
 def get_pivot_row(simplex: list[list[MNum]]) -> Optional[int]:
@@ -202,23 +305,29 @@ def get_pivot_row(simplex: list[list[MNum]]) -> Optional[int]:
     return pivot_row
 
 
-def get_pivot_column(simplex: list[list[MNum]], pivot_row: int) -> Optional[int]:
-    """Выбор ведущего столбца по минимальному отношению delta_j / |a_rj| среди a_rj < 0 (правило Бланда)."""
+def get_pivot_column(
+    simplex: list[list[MNum]],
+    pivot_row: int,
+    dropped: Optional[set[int]] = None,
+    prefer_sign: int = -1,
+    basis: Optional[list[int]] = None,
+) -> Optional[int]:
+    """Выбор ведущего столбца по минимальному отношению delta_j / |a_rj| среди небазисных a_rj нужного знака."""
     min_ratio = float('inf')
     pivot_col = None
 
     rows_coefs = simplex[pivot_row]
     index_row = simplex[-1]
-
     num_cols = len(rows_coefs) - 1
+    skip = set(dropped or ()) | set(basis or ())
 
     for i in range(num_cols):
+        if i in skip:
+            continue
         a_i = rows_coefs[i].c
-
-        if a_i < -1e-9:
+        if (prefer_sign < 0 and a_i < -1e-9) or (prefer_sign > 0 and a_i > 1e-9):
             delta_j = max(0.0, index_row[i].c)
             ratio = delta_j / abs(a_i)
-
             if ratio < min_ratio - 1e-11:
                 min_ratio = ratio
                 pivot_col = i
@@ -269,31 +378,162 @@ def solve_dual_simplex(task: LinearTask) -> SolveResult:
             message="Двойственный симплекс-метод не поддерживает свободные переменные '∀' без изменения размерности задачи."
         )
 
-    simplex_table, basis, xi_signs, neg_vars = build_simplex_table(task=task)
-    steps = [{"tableau": copy.deepcopy(simplex_table), "basis": list(basis)}]
+    num_vars = len(task['objective_coefficients'])
+    norm_A, norm_b, is_eq, xi_signs, initial_deltas, neg_vars = _prepare_normalized(task)
 
+    simplex_table, basis = _build_table_from_normalized(norm_A, norm_b, initial_deltas, num_vars)
+    eq_slacks = {num_vars + i for i, eq in enumerate(is_eq) if eq}
+    dropped: set[int] = set()
+    steps: list[dict] = [{
+        "tableau": copy.deepcopy(simplex_table),
+        "basis": list(basis),
+        "dropped": [],
+    }]
+
+    # Этап 1а: достижение двойственной допустимости (Δ >= 0)
     if neg_vars:
-        min_k = min(neg_vars, key=lambda j: simplex_table[-1][j].c)
-        art_row_idx = len(basis) - 1
+        target_basis = _choose_dual_feasible_basis(norm_A, initial_deltas, is_eq, norm_b)
 
-        steps[0]["note"] = (
-            f"Начальный базис не является двойственно допустимым (Δ_{min_k + 1} = {simplex_table[-1][min_k].c:g} < 0). "
-            f"Введено искусственное ограничение с параметром M."
+        if target_basis is not None:
+            target_set = set(target_basis)
+            first_note = True
+            while set(basis) != target_set:
+                entering_cands = [c for c in target_basis if c not in basis]
+                leaving_rows = [r for r, bvar in enumerate(basis) if bvar not in target_set]
+
+                # Приоритет: самая отрицательная Δ_c, вывод искусственной строки от '=', наибольший |a_rc|
+                best_pair = None
+                best_score = None
+                for c in entering_cands:
+                    d_c = simplex_table[-1][c].c
+                    is_neg = 0 if d_c < -1e-9 else 1
+                    for r in leaving_rows:
+                        elem = simplex_table[r][c].c
+                        if abs(elem) > 1e-9:
+                            not_eq = 0 if basis[r] in eq_slacks else 1
+                            score = (is_neg, d_c, not_eq, -abs(elem))
+                            if best_score is None or score < best_score:
+                                best_score = score
+                                best_pair = (r, c)
+
+                if best_pair is None:
+                    break
+
+                r, c = best_pair
+                old_var = basis[r]
+                steps[-1]["pivot"] = (r, c)
+                suffix = " (исключается, т.к. ограничение — равенство)." if old_var in eq_slacks else "."
+                if first_note:
+                    min_k = min(neg_vars, key=lambda j: initial_deltas[j])
+                    delta_val = f"{initial_deltas[min_k]:g}".replace("-", "−")
+                    steps[-1]["note"] = (
+                        f"Начальный базис не является двойственно допустимым (Δ{min_k + 1} = {delta_val} < 0). "
+                        f"Вводим {_var_name(c, num_vars)}, выводим {_var_name(old_var, num_vars)}{suffix}"
+                    )
+                    first_note = False
+                else:
+                    steps[-1]["note"] = (
+                        f"Приводим базис к двойственно допустимому: "
+                        f"вводим {_var_name(c, num_vars)}, выводим {_var_name(old_var, num_vars)}{suffix}"
+                    )
+
+                basis[r] = c
+                recalculate_table(simplex=simplex_table, pivot_row=r, pivot_column=c)
+                if old_var in eq_slacks:
+                    dropped.add(old_var)
+
+                steps.append({
+                    "tableau": copy.deepcopy(simplex_table),
+                    "basis": list(basis),
+                    "dropped": sorted(dropped),
+                })
+        else:
+            # Двойственная задача несовместна — используем искусственное ограничение с параметром M
+            art_row = [1.0 if j in neg_vars else 0.0 for j in range(num_vars)]
+            norm_A_m = list(norm_A) + [art_row]
+            norm_b_m = list(norm_b) + [MNum(0.0, 1.0)]
+            simplex_table, basis = _build_table_from_normalized(norm_A_m, norm_b_m, initial_deltas, num_vars)
+            steps = [{
+                "tableau": copy.deepcopy(simplex_table),
+                "basis": list(basis),
+                "dropped": [],
+            }]
+            min_k = min(neg_vars, key=lambda j: simplex_table[-1][j].c)
+            art_row_idx = len(basis) - 1
+            delta_val = f"{simplex_table[-1][min_k].c:g}".replace("-", "−")
+            steps[0]["pivot"] = (art_row_idx, min_k)
+            steps[0]["note"] = (
+                f"Начальный базис не является двойственно допустимым (Δ{min_k + 1} = {delta_val} < 0) "
+                f"и двойственная задача несовместна. Введено искусственное ограничение с параметром M: "
+                f"вводим x{min_k + 1}, выводим s{art_row_idx + 1}."
+            )
+            basis[art_row_idx] = min_k
+            recalculate_table(simplex=simplex_table, pivot_row=art_row_idx, pivot_column=min_k)
+            steps.append({
+                "tableau": copy.deepcopy(simplex_table),
+                "basis": list(basis),
+                "dropped": [],
+            })
+
+    # Этап 1б: вывод оставшихся искусственных переменных от '=' с сохранением Δ >= 0
+    while True:
+        eq_rows = [r for r, bvar in enumerate(basis) if bvar in eq_slacks]
+        if not eq_rows:
+            break
+
+        # Берём строку с наибольшим |b_r|
+        r = max(eq_rows, key=lambda idx: abs(float(simplex_table[idx][-1])))
+        v = basis[r]
+        b_r = simplex_table[r][-1]
+
+        if b_r.is_negative():
+            c = get_pivot_column(simplex_table, r, dropped=dropped, prefer_sign=-1, basis=basis)
+            if c is None:
+                c = get_pivot_column(simplex_table, r, dropped=dropped, prefer_sign=1, basis=basis)
+        else:
+            c = get_pivot_column(simplex_table, r, dropped=dropped, prefer_sign=1, basis=basis)
+            if c is None:
+                c = get_pivot_column(simplex_table, r, dropped=dropped, prefer_sign=-1, basis=basis)
+
+        if c is None:
+            if abs(b_r.c) > 1e-9 or b_r.has_m():
+                return SolveResult(
+                    status='infeasible',
+                    plan=None,
+                    objective_value=None,
+                    steps=steps,
+                    message='Система ограничений несовместна (равенство приводит к противоречию)!'
+                )
+            # Зависимое равенство 0 = 0: удаляем строку
+            steps[-1]["note"] = f"Ограничение {_var_name(v, num_vars)} (0 = 0) линейно зависимо и исключается."
+            simplex_table.pop(r)
+            basis.pop(r)
+            dropped.add(v)
+            steps.append({
+                "tableau": copy.deepcopy(simplex_table),
+                "basis": list(basis),
+                "dropped": sorted(dropped),
+            })
+            continue
+
+        steps[-1]["pivot"] = (r, c)
+        steps[-1]["note"] = (
+            f"Выводим переменную {_var_name(v, num_vars)} (ограничение — равенство): "
+            f"вводим {_var_name(c, num_vars)}, выводим {_var_name(v, num_vars)} (исключается)."
         )
-
-        # Выполняем предварительный шаг по обнулению отрицательной оценки
-        basis[art_row_idx] = min_k
-        recalculate_table(simplex=simplex_table, pivot_row=art_row_idx, pivot_column=min_k)
-
+        basis[r] = c
+        recalculate_table(simplex=simplex_table, pivot_row=r, pivot_column=c)
+        dropped.add(v)
         steps.append({
             "tableau": copy.deepcopy(simplex_table),
             "basis": list(basis),
-            "note": f"Подготовительный шаг: ввели x{min_k + 1} вместо s{art_row_idx + 1} для достижения двойственной допустимости."
+            "dropped": sorted(dropped),
         })
 
+    # Этап 2: основной цикл двойственного симплекс-метода
     iterations = 0
     max_iterations = 100
-    seen_bases = {tuple(basis)}
+    seen_bases = {(tuple(basis), tuple(sorted(dropped)))}
 
     while iterations < max_iterations:
         pivot_row = get_pivot_row(simplex=simplex_table)
@@ -301,7 +541,7 @@ def solve_dual_simplex(task: LinearTask) -> SolveResult:
         if pivot_row is None:
             break
 
-        pivot_col = get_pivot_column(simplex=simplex_table, pivot_row=pivot_row)
+        pivot_col = get_pivot_column(simplex=simplex_table, pivot_row=pivot_row, dropped=dropped, prefer_sign=-1, basis=basis)
 
         if pivot_col is None:
             return SolveResult(
@@ -312,14 +552,19 @@ def solve_dual_simplex(task: LinearTask) -> SolveResult:
                 message='В ведущей строке нет отрицательных элементов => многогранник решений пуст (ОДЗ пуста)!'
             )
 
+        steps[-1]["pivot"] = (pivot_row, pivot_col)
         basis[pivot_row] = pivot_col
         recalculate_table(simplex=simplex_table, pivot_row=pivot_row, pivot_column=pivot_col)
 
-        steps.append({"tableau": copy.deepcopy(simplex_table), "basis": list(basis)})
+        steps.append({
+            "tableau": copy.deepcopy(simplex_table),
+            "basis": list(basis),
+            "dropped": sorted(dropped),
+        })
         iterations += 1
 
-        b_tuple = tuple(basis)
-        if b_tuple in seen_bases:
+        state_key = (tuple(basis), tuple(sorted(dropped)))
+        if state_key in seen_bases:
             return SolveResult(
                 status="iteration_limit",
                 plan=None,
@@ -327,7 +572,7 @@ def solve_dual_simplex(task: LinearTask) -> SolveResult:
                 steps=steps,
                 message="Обнаружено зацикливание базисов в симплекс-методе."
             )
-        seen_bases.add(b_tuple)
+        seen_bases.add(state_key)
 
     if iterations >= max_iterations:
         return SolveResult(
@@ -338,15 +583,11 @@ def solve_dual_simplex(task: LinearTask) -> SolveResult:
             message="Превышен лимит итераций."
         )
 
-    num_vars = len(task['objective_coefficients'])
-
     is_unbounded = False
     for row_idx, var_idx in enumerate(basis):
-        if var_idx < num_vars:
-            val = simplex_table[row_idx][-1]
-            if val.has_m():
-                is_unbounded = True
-                break
+        if var_idx < num_vars and simplex_table[row_idx][-1].has_m():
+            is_unbounded = True
+            break
 
     if simplex_table[-1][-1].has_m():
         is_unbounded = True

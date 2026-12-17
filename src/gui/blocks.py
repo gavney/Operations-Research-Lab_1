@@ -303,6 +303,27 @@ def _n(v) -> str:
     return f"{v:.3f}".rstrip("0").rstrip(".")
 
 
+def _heading_need(blocks: list[Block], idx: int, rows_per_page: int) -> int:
+    """Сколько строк нужно заголовку вместе со следующим блоком, чтобы не отрываться от него."""
+    b = blocks[idx]
+    gap = 0
+    j = idx + 1
+    while j < len(blocks) and isinstance(blocks[j], Gap):
+        gap += blocks[j].rows
+        j += 1
+    if j >= len(blocks) or isinstance(blocks[j], PageBreak):
+        return b.rows
+    nb = blocks[j]
+    if isinstance(nb, (TableBlock, TransportBlock)):
+        total = b.rows + gap + nb.rows
+        return total if total <= rows_per_page else b.rows
+    follow = 0
+    while j < len(blocks) and not isinstance(blocks[j], PageBreak) and follow < 3:
+        follow += blocks[j].rows
+        j += 1
+    return b.rows + gap + min(3, follow)
+
+
 def paginate(blocks: list[Block], rows_per_page: int = 26) -> list[list[tuple[int, Block]]]:
     pages: list[list[tuple[int, Block]]] = [[]]
     r = 0
@@ -314,7 +335,7 @@ def paginate(blocks: list[Block], rows_per_page: int = 26) -> list[list[tuple[in
             continue
         need = b.rows
         if isinstance(b, Heading) or (isinstance(b, TextLine) and b.bold):
-            need += 3   # заголовок не оставляем одного внизу листа
+            need = _heading_need(blocks, k, rows_per_page)
         if r + need > rows_per_page and pages[-1]:
             pages.append([])
             r = 0
